@@ -54,11 +54,15 @@ class ProcessingConfig:
     analyze_structure: bool = True
     enrich_content: bool = False
     assess_quality: bool = True
+    translate_to_english: bool = False
     language_detection_model: str | None = None
     language_detection_task: str = "text-classification"
     sensitive_content_model: str | None = None
     sensitive_content_task: str = "token-classification"
     sensitive_score_threshold: float = 0.5
+    translation_task: str = "translation"
+    translation_target_language: str = "en"
+    translation_model_map: dict[str, str] = field(default_factory=dict)
     custom_options: dict[str, Any] = field(default_factory=dict)
 
 
@@ -96,6 +100,7 @@ class ProcessingOutput:
     extracted_content: Any = None
     normalized_content: Any = None
     text_for_tokenization: str | None = None
+    translated_text: str | None = None
     language: str | None = None
     secondary_languages: list[str] = field(default_factory=list)
     pii_entities: list[dict[str, Any]] = field(default_factory=list)
@@ -149,6 +154,9 @@ class BasicProcessing(ABC):
 
         if processing_input.config.detect_language:
             output = self.detect_language(output, processing_input)
+
+        if processing_input.config.translate_to_english:
+            output = self.translate_to_english(output, processing_input)
 
         if processing_input.config.detect_pii:
             output = self.detect_sensitive_content(output, processing_input)
@@ -423,6 +431,72 @@ class BasicProcessing(ABC):
 
         return output
 
+    def translate_to_english(
+        self,
+        output: ProcessingOutput,
+        processing_input: ProcessingInput,
+    ) -> ProcessingOutput:
+        """
+        Translate non-English text into English using a Hugging Face pipeline.
+
+        If the text is already English, or if the language cannot be resolved to
+        a supported translation model, the original text is preserved.
+        """
+
+        text = self._get_translation_text(output)
+        if not text:
+            return output
+
+        detected_language = self._normalize_language_code(output.language)
+        target_language = processing_input.config.translation_target_language.lower()
+
+        if not detected_language:
+            output.warnings.append(
+                "Translation skipped because no detected language was available."
+            )
+            return output
+
+        if detected_language == target_language:
+            output.translated_text = text
+            return output
+
+        model_name = self._resolve_translation_model(
+            source_language=detected_language,
+            processing_input=processing_input,
+        )
+        if not model_name:
+            output.warnings.append(
+                f"Translation skipped because no Hugging Face model mapping was found for '{detected_language}' to '{target_language}'."
+            )
+            return output
+
+        try:
+            translator = self._get_pipeline(
+                task=processing_input.config.translation_task,
+                model=model_name,
+            )
+            result = translator(text)
+            translated_text = self._extract_translated_text(result)
+            if translated_text:
+                output.translated_text = translated_text
+                output.text_for_tokenization = translated_text
+                output.normalized_content = translated_text
+                output.metadata["translation"] = {
+                    "model": model_name,
+                    "source_language": detected_language,
+                    "target_language": target_language,
+                }
+            else:
+                output.warnings.append(
+                    f"Translation pipeline '{model_name}' returned no translated text."
+                )
+        except Exception as exc:  # pragma: no cover - runtime dependency path
+            output.warnings.append(
+                f"Translation failed using Hugging Face pipeline '{model_name}': {exc}"
+            )
+
+        return output
+
     def enrich(
         self,
         output: ProcessingOutput,
@@ -503,6 +577,13 @@ class BasicProcessing(ABC):
             return stripped or None
         return None
 
+    def _get_translation_text(self, output: ProcessingOutput) -> str | None:
+        text = output.text_for_tokenization or output.normalized_content or output.extracted_content
+        if isinstance(text, str):
+            stripped = text.strip()
+            return stripped or None
+        return None
+
     def _normalize_sensitive_entities(
         self,
         result: Any,
@@ -554,3 +635,93 @@ class BasicProcessing(ABC):
             )
 
         return redacted_text
+
+    def _normalize_language_code(self, language_label: str | None) -> str | None:
+        if not language_label:
+            return None
+
+        normalized = language_label.strip().lower()
+        language_map = {
+            "english": "en",
+            "en": "en",
+            "eng": "en",
+            "french": "fr",
+            "fr": "fr",
+            "fra": "fr",
+            "spanish": "es",
+            "es": "es",
+            "spa": "es",
+            "german": "de",
+            "de": "de",
+            "deu": "de",
+            "italian": "it",
+            "it": "it",
+            "ita": "it",
+            "portuguese": "pt",
+            "pt": "pt",
+            "por": "pt",
+            "dutch": "nl",
+            "nl": "nl",
+            "russian": "ru",
+            "ru": "ru",
+            "japanese": "ja",
+            "ja": "ja",
+            "jpn": "ja",
+            "korean": "ko",
+            "ko": "ko",
+            "kor": "ko",
+            "chinese": "zh",
+            "zh": "zh",
+            "zho": "zh",
+            "arabic": "ar",
+            "ar": "ar",
+            "hindi": "hi",
+            "hi": "hi",
+            "turkish": "tr",
+            "tr": "tr",
+            "polish": "pl",
+            "pl": "pl",
+            "ukrainian": "uk",
+            "uk": "uk",
+        }
+        return language_map.get(normalized, normalized if len(normalized) == 2 else None)
+
+    def _resolve_translation_model(
+        self,
+        source_language: str,
+        processing_input: ProcessingInput,
+    ) -> str | None:
+        configured_models = processing_input.config.translation_model_map
+        if source_language in configured_models:
+            return configured_models[source_language]
+
+        default_models = {
+            "fr": "Helsinki-NLP/opus-mt-fr-en",
+            "es": "Helsinki-NLP/opus-mt-es-en",
+            "de": "Helsinki-NLP/opus-mt-de-en",
+            "it": "Helsinki-NLP/opus-mt-it-en",
+            "pt": "Helsinki-NLP/opus-mt-pt-en",
+            "nl": "Helsinki-NLP/opus-mt-nl-en",
+            "ru": "Helsinki-NLP/opus-mt-ru-en",
+            "ja": "Helsinki-NLP/opus-mt-ja-en",
+            "ko": "Helsinki-NLP/opus-mt-ko-en",
+            "zh": "Helsinki-NLP/opus-mt-zh-en",
+            "ar": "Helsinki-NLP/opus-mt-ar-en",
+            "hi": "Helsinki-NLP/opus-mt-hi-en",
+            "tr": "Helsinki-NLP/opus-mt-tr-en",
+            "pl": "Helsinki-NLP/opus-mt-pl-en",
+            "uk": "Helsinki-NLP/opus-mt-uk-en",
+        }
+        return default_models.get(source_language)
+
+    def _extract_translated_text(self, result: Any) -> str | None:
+        if not isinstance(result, list) or not result:
+            return None
+
+        first_item = result[0]
+        if isinstance(first_item, dict):
+            translated_text = first_item.get("translation_text")
+            if isinstance(translated_text, str):
+                return translated_text.strip() or None
+
+        return None
